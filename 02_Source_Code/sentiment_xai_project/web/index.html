@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sentiment XAI · 注意力机制全过程</title>
+<link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+<div class="page">
+
+  <header class="hero">
+    <div>
+      <div class="eyebrow">NLP · XAI · ATTENTION PIPELINE</div>
+      <h1>情感分析 + 注意力机制<span class="accent">全过程</span></h1>
+      <p class="sub">
+        DistilBERT · 6 层 · 12 头 · 768 维。一次前向里从分词一路走到词级归因，
+        每一步都给出张量形状，并把手工复现的中间结果与模型内部数值逐项对齐。
+      </p>
+    </div>
+    <div class="hero-stats" id="heroStats">
+      <div class="hstat"><span class="k">Model</span><span class="v">distilbert-sst-2</span></div>
+      <div class="hstat"><span class="k">Layers × Heads</span><span class="v">6 × 12</span></div>
+      <div class="hstat"><span class="k">Hidden</span><span class="v">768 = 12 × 64</span></div>
+    </div>
+  </header>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>输入</h2>
+      <span class="hint">回车 = 全流程；空输入 = 示例句子</span>
+    </div>
+    <div class="input-row">
+      <textarea id="text" rows="2" spellcheck="false">The cake tastes great but it is too expensive</textarea>
+      <button id="run" class="primary">
+        <span class="btn-label">Run Analysis</span>
+        <span class="spinner" aria-hidden="true"></span>
+      </button>
+    </div>
+    <div class="samples" id="samples">
+      <button data-text="The cake tastes great but it is too expensive">示例：褒贬混合</button>
+      <button data-text="This movie is an absolute masterpiece">强烈正面</button>
+      <button data-text="The service was slow and the food arrived cold">强烈负面</button>
+      <button data-text="I waited forty minutes for a lukewarm coffee">中性叙述</button>
+    </div>
+    <div class="run-state" id="runState"></div>
+  </section>
+
+  <section class="summary" id="summary" hidden>
+    <div class="pred-card">
+      <div class="pred-label">预测</div>
+      <div class="pred-value" id="predValue">—</div>
+      <div class="prob-bars" id="probBars"></div>
+    </div>
+    <div class="summary-grid">
+      <div class="sum-item"><span class="k">置信度</span><span class="v" id="sumConf">—</span></div>
+      <div class="sum-item"><span class="k">Token 数 T</span><span class="v" id="sumT">—</span></div>
+      <div class="sum-item"><span class="k">注意力校验误差</span><span class="v" id="sumErr">—</span></div>
+      <div class="sum-item"><span class="k">残差+LN 校验误差</span><span class="v" id="sumErr2">—</span></div>
+    </div>
+    <div class="hl-block">
+      <div class="hl-title">词级归因 · attention rollout（越红越重）</div>
+      <div class="hl-text" id="hlText"></div>
+    </div>
+  </section>
+
+  <section class="panel" id="overview" hidden>
+    <div class="panel-head">
+      <h2><span class="num">§</span>机制总览</h2>
+      <span class="hint">红框 = 代码里手工复现并逐项校验的部分</span>
+    </div>
+    <img id="imgPipeline" class="figure" alt="机制流程图" />
+  </section>
+
+  <section class="panel" id="probe" hidden>
+    <div class="panel-head">
+      <h2><span class="num">◎</span>单头拆解 · 交互</h2>
+      <div class="selectors">
+        <label>层 L <select id="layerSel"></select></label>
+        <label>头 H <select id="headSel"></select></label>
+      </div>
+    </div>
+    <div class="probe-grid">
+      <div class="heat-wrap">
+        <div class="heat-title">原始打分 S = Q·Kᵀ / √d_k<span>有正有负，只是匹配度</span></div>
+        <div class="heat" id="heatScores"></div>
+      </div>
+      <div class="heat-wrap">
+        <div class="heat-title">softmax 之后 A<span>同一行转成概率，每行和 = 1</span></div>
+        <div class="heat" id="heatWeights"></div>
+      </div>
+    </div>
+    <div class="probe-stats" id="probeStats"></div>
+    <div class="tooltip" id="tooltip"></div>
+  </section>
+
+  <section class="panel" id="stages" hidden>
+    <div class="panel-head">
+      <h2><span class="num">§</span>十个阶段</h2>
+      <span class="hint">数字与高亮随上方 L / H 选择联动</span>
+    </div>
+    <div class="stage-grid">
+
+      <article class="stage">
+        <div class="stage-head"><span class="step">0</span>分词</div>
+        <div class="kv"><span>序列长度 T</span><b id="st0-t">—</b></div>
+        <div class="chips" id="st0-tokens"></div>
+        <p class="note">带 <code>##</code> 前缀的是同一个词的后续片段，最后会合并回原词。</p>
+      </article>
+
+      <article class="stage">
+        <div class="stage-head"><span class="step">1</span>词嵌入 + 位置嵌入</div>
+        <div class="kv"><span>word_emb → X_l</span><b id="st1-shape">—</b></div>
+        <div class="kv"><span>pos_emb 行数</span><b id="st1-pos">—</b></div>
+        <div class="mini-bars" id="st1-norms"></div>
+        <p class="note">位置 i 的向量只由 i 决定；同一个词放在不同位置，输入向量就不同。</p>
+      </article>
+
+      <article class="stage">
+        <div class="stage-head"><span class="step">2</span>线性投影 Q / K / V</div>
+        <div class="kv"><span>Q</span><b id="st2-q">—</b></div>
+        <div class="kv"><span>拆头后 Q_h</span><b id="st2-qh">—</b></div>
+        <div class="kv"><span>K / V（同形状）</span><b id="st2-kv">—</b></div>
+        <div class="kv"><span>例：Q[<i id="st2-focus">—</i>] · K[CLS]</span><b class="dot" id="st2-dot">—</b></div>
+        <p class="note">内积越大，说明这个 key 提供的信息和这个 query 想找的东西越对得上。</p>
+      </article>
+
+      <article class="stage">
+        <div class="stage-head"><span class="step">3</span>打分 S = Q·Kᵀ</div>
+        <div class="kv"><span>本层范围</span><b id="st3-range">—</b></div>
+        <div class="top5" id="st3-top"></div>
+      </article>
+
+      <article class="stage">
+        <div class="stage-head"><span class="step">4</span>缩放 ÷ √d_k</div>
+        <div class="kv"><span>d_k = <i id="st4-dk">—</i>，√d_k</span><b id="st4-root">—</b></div>
+        <div class="kv"><span>[CLS] 行标准差</span><b id="st4-std">—</b></div>
+        <p class="note">d_k 越大内积方差越大，softmax 会被推成近似 one-hot、梯度几乎消失；除以 √d_k 把方差拉回 1 附近。</p>
+      </article>
+
+      <article class="stage">
+        <div class="stage-head"><span class="step">5</span>softmax(-1) → 权重</div>
+        <div class="kv"><span>每行求和</span><b id="st5-sum">—</b></div>
+        <div class="kv"><span>该头归一化熵</span><b id="st5-ent">—</b></div>
+        <div class="top5" id="st5-top"></div>
+      </article>
+
+      <article class="stage">
+        <div class="stage-head"><span class="step">6</span>加权求和 C = A·V</div>
+        <div class="kv"><span>A × V</span><b id="st6-shapes">—</b></div>
+        <div class="kv"><span>拼头回 768 维</span><b id="st6-cat">—</b></div>
+        <div class="kv"><span>‖C[CLS]‖₂</span><b id="st6-norm">—</b></div>
+        <p class="note">每一行都是凸组合：新向量 = 所有位置的 V 按注意力比例混合。</p>
+      </article>
+
+      <article class="stage">
+        <div class="stage-head"><span class="step">7</span>输出投影 + 残差 + LayerNorm</div>
+        <div class="kv"><span>W_O · C</span><b id="st7-out">—</b></div>
+        <div class="kv"><span>sa_layer_norm</span><b id="st7-sa">—</b></div>
+        <div class="check-row" id="st7-check"></div>
+        <p class="note">这里一个 Transformer block 的注意力部分，从输入一路复现到了输出。</p>
+      </article>
+
+      <article class="stage wide">
+        <div class="stage-head"><span class="step">8</span>跨层：6 个 block 各算一遍</div>
+        <table class="mini-table" id="st8-table">
+          <thead><tr><th>层</th><th>[CLS] 峰值 token</th><th>权重</th><th>头间熵 平均 / 最尖 / 最平</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </article>
+
+      <article class="stage wide">
+        <div class="stage-head"><span class="step">9</span>汇总成人类能读的解释</div>
+        <div class="attr-grid">
+          <div>
+            <div class="attr-title">方案 A · 最后一层多头平均</div>
+            <div class="top5" id="st9-a"></div>
+          </div>
+          <div>
+            <div class="attr-title">方案 B · attention rollout</div>
+            <div class="top5" id="st9-b"></div>
+          </div>
+        </div>
+        <div class="check-row" id="st9-pred"></div>
+      </article>
+
+    </div>
+  </section>
+
+  <section class="panel" id="figs" hidden>
+    <div class="panel-head">
+      <h2><span class="num">◫</span>多头全景与层间演化</h2>
+      <span class="hint">与命令行 / Streamlit 版同一套 matplotlib 代码</span>
+    </div>
+    <div class="fig-stack">
+      <figure><img id="imgHeads" class="figure" alt="6 层 12 头注意力矩阵" /><figcaption>6 层 × 12 头；行 = query，列 = key，每格按自身最大值归一化</figcaption></figure>
+      <figure><img id="imgLayers" class="figure" alt="[CLS] 注意力随层演化" /><figcaption>[CLS] 的注意力（多头平均）随层数演化</figcaption></figure>
+    </div>
+  </section>
+
+  <section class="panel" id="attrPanel" hidden>
+    <div class="panel-head">
+      <h2><span class="num">◫</span>词级归因对比</h2>
+      <span class="hint">分数按最大值归一化到 0~1</span>
+    </div>
+    <img id="imgWords" class="figure" alt="词级重要性热力图" />
+    <table class="mini-table" id="wordTable">
+      <thead><tr><th>word</th><th>A：最后一层</th><th>B：rollout</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <p class="note">rollout 会把权重摊到虚词上（如 the），说明它更平滑，但不等于更可信——这正是注意力类解释被批评的地方。</p>
+  </section>
+
+  <footer>
+    <span>Sentiment Analysis + XAI</span>
+    <span>Flask · <b id="footPort">8000</b> · 数值与 <code>main.py</code> 一致</span>
+  </footer>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

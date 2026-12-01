@@ -3,3 +3,5 @@ torch
 matplotlib
 numpy
 streamlit
+colorama
+flask>=3.0
