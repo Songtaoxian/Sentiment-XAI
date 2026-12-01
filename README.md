@@ -1,4 +1,4 @@
-# Team 8 · Sentiment Analysis + XAI
+# Sentiment Analysis + XAI
 
 一个自包含的可解释情感分析 demo：给一句英文评论，先预测情感，再把产生这个解释的**整条 self-attention
 计算链路**摊开——每个张量形状都打印出来，每一步手工复算的结果都和模型内部数值逐项对齐。
