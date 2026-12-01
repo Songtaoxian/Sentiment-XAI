@@ -16,12 +16,50 @@ import argparse
 import json
 import os
 import shutil
+import sys
 import threading
 import time
 import uuid
 import webbrowser
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+MODEL_NAME = "distilbert-base-uncased-finetuned-sst-2-english"
+
+
+def cache_dir():
+    """huggingface 缓存根目录（尊重 HF_HOME / HUGGINGFACE_HUB_CACHE）。"""
+    return (os.environ.get("HUGGINGFACE_HUB_CACHE")
+            or os.path.join(os.environ.get("HF_HOME") or os.path.expanduser("~/.cache"),
+                            "huggingface", "hub"))
+
+
+def model_is_cached():
+    repo = os.path.join(cache_dir(), "models--" + MODEL_NAME.replace("/", "--"))
+    snaps = os.path.join(repo, "snapshots")
+    return os.path.isdir(snaps) and bool(os.listdir(snaps))
+
+
+def go_offline_if_cached():
+    """模型已在本地缓存时切到离线模式。
+
+    否则 from_pretrained 会对每份元数据（tokenizer_config.json / config.json …）
+    先发一个 HEAD 请求探活：连不上 huggingface.co 时，单个文件要重试 5 次、
+    每次连接超时 10s、退避 1+2+4+8s，累计约 65s，几个文件就是两三分钟。
+    离线模式下这些请求全部跳过，模型直接从缓存读。
+    """
+    if os.environ.get("HF_HUB_OFFLINE") == "1" or os.environ.get("TRANSFORMERS_OFFLINE") == "1":
+        return "imposed"
+    if "--online" in sys.argv:
+        return "online"
+    if model_is_cached():
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+        return "cached"
+    return "first-run"
+
+
+OFFLINE_MODE = go_offline_if_cached()
 
 import numpy as np
 import torch
@@ -298,13 +336,21 @@ def main():
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--online", action="store_true",
+                    help="强制联网校验/下载模型（缓存已存在时默认离线，避免每次启动干等 2~3 分钟）")
     args = ap.parse_args()
     PORT = args.port
 
+    if OFFLINE_MODE == "cached":
+        print(f"Model cached → offline mode（跳过 huggingface.co 探测，缓存：{cache_dir()}）")
+    elif OFFLINE_MODE == "first-run":
+        print("本地无缓存 → 首次运行需要联网下载模型")
+
     print("Loading model...")
+    t0 = time.time()
     get_model()
     pipeline_figure()
-    print("Model loaded.")
+    print(f"Model loaded. ({time.time() - t0:.1f}s)")
 
     url = f"http://{args.host}:{PORT}"
     print(f"\n  →  {url}\n")
