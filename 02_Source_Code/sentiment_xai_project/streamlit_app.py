@@ -1,4 +1,4 @@
-"""Streamlit 版：用 5 个页签把注意力机制的完整流程看完。
+"""Streamlit 版：用 4 个页签把注意力机制的完整流程看完。
 
 启动方式（项目目录下）：
     streamlit run streamlit_app.py
@@ -9,7 +9,7 @@ import streamlit as st
 
 from utils.model_loader import load_model
 from utils.attention_trace import (
-    trace_layer,
+    trace_all_layers,
     attention_rollout,
     head_entropy,
     pick_peaked_head,
@@ -33,25 +33,26 @@ def get_model():
 
 @st.cache_data(show_spinner=False)
 def pipeline_fig():
-    path = "output/01_pipeline.png"
-    plot_pipeline(path)
-    return path
+    return plot_pipeline(save_path=None)
 
 
 @st.cache_data(show_spinner=False)
 def analyze(text):
-    """一次算完所有层，并把四张图落盘，返回后续要用的数值。"""
+    """一次前向算完所有层，并在内存中生成 PNG 字节流，避免多会话写文件互相覆盖。"""
     model, tokenizer = get_model()
-    n_layers = model.config.n_layers
-    dim = model.config.dim
-    traces = {l: trace_layer(model, tokenizer, text, layer=l) for l in range(n_layers)}
-    tr = traces[n_layers - 1]
-    tokens = tr["tokens"]
-    attn = tr["attn_layers"]
-    t = len(tokens)
+    tr_all = trace_all_layers(model, tokenizer, text)
+    n_layers = tr_all["n_layers"]
+    dim = tr_all["dim"]
+    layers_map = tr_all["layers"]
+    tr = layers_map[n_layers - 1]
 
-    s_all = {l: traces[l]["scores"][0].cpu().numpy() for l in range(n_layers)}
-    w_all = {l: traces[l]["weights"][0].cpu().numpy() for l in range(n_layers)}
+    tokens = tr_all["tokens"]
+    attn = tr_all["attn_layers"]
+
+    raw_all = {l: layers_map[l]["raw_scores"][0].cpu().numpy() for l in range(n_layers)}
+    s_all = {l: layers_map[l]["scores"][0].cpu().numpy() for l in range(n_layers)}
+    w_all = {l: layers_map[l]["weights"][0].cpu().numpy() for l in range(n_layers)}
+    metrics_by_layer = {l: layers_map[l]["metrics"] for l in range(n_layers)}
 
     head_idx, head_top = pick_peaked_head(w_all[n_layers - 1])
 
@@ -60,36 +61,34 @@ def analyze(text):
     words, s_last = merge_subwords(tokens, last_row)
     _, s_roll = merge_subwords(tokens, roll)
 
-    p_head = "output/02_mechanism.png"
-    plot_mechanism(
+    fig_head = plot_mechanism(
         tokens, s_all[n_layers - 1][head_idx], w_all[n_layers - 1][head_idx],
         title=f"单头注意力拆解：第 L{n_layers - 1} 层 · H{head_idx} 头（[CLS] 最关注 {tokens[head_top]!r}）",
-        save_path=p_head,
+        save_path=None,
     )
-    p_heads = "output/03_heads_grid.png"
-    plot_heads_grid(attn, tokens, save_path=p_heads)
-    p_layers = "output/04_layer_evolution.png"
-    plot_layer_evolution(attn, tokens, save_path=p_layers)
-    p_words = "output/05_word_importance.png"
-    plot_word_importance(
+    fig_heads = plot_heads_grid(attn, tokens, save_path=None)
+    fig_layers = plot_layer_evolution(attn, tokens, save_path=None)
+    fig_words = plot_word_importance(
         words,
         {f"A：最后一层 L{n_layers - 1}": s_last, "B：attention rollout": s_roll},
-        save_path=p_words,
+        save_path=None,
     )
 
     return {
         "tokens": tokens,
         "attn": attn,
+        "raw_all": raw_all,
         "s_all": s_all,
         "w_all": w_all,
         "n_layers": n_layers,
         "dim": dim,
-        "n_heads": tr["n_heads"],
-        "head_dim": tr["head_dim"],
-        "label": tr["pred_label"],
-        "confidence": tr["confidence"],
+        "n_heads": tr_all["n_heads"],
+        "head_dim": tr_all["head_dim"],
+        "label": tr_all["pred_label"],
+        "confidence": tr_all["confidence"],
         "head_idx": head_idx,
         "metrics": tr["metrics"],
+        "metrics_by_layer": metrics_by_layer,
         "shapes": {
             "q": tuple(tr["q"].shape),
             "qh": tuple(tr["qh"].shape),
@@ -100,7 +99,7 @@ def analyze(text):
         "words": words,
         "s_last": s_last,
         "s_roll": s_roll,
-        "figs": [p_head, p_heads, p_layers, p_words],
+        "figs": [fig_head, fig_heads, fig_layers, fig_words],
     }
 
 
@@ -116,9 +115,15 @@ text_input = st.text_area(
 )
 run_btn = st.button("Run Analysis", type="primary")
 
-if run_btn and text_input.strip():
-    with st.spinner("拆解 6 层注意力中…"):
-        st.session_state["res"] = analyze(text_input.strip())
+if run_btn:
+    if not text_input.strip():
+        st.warning("请输入一段英文评论文本后再运行。")
+    else:
+        with st.spinner("拆解 6 层注意力中…"):
+            try:
+                st.session_state["res"] = analyze(text_input.strip())
+            except ValueError as e:
+                st.error(str(e))
 
 res = st.session_state.get("res")
 
@@ -156,8 +161,8 @@ with tab1:
          "说明": "三个独立的 768→768 矩阵"},
         {"步骤": "3. 拆多头", "张量": "Q_h / K_h / V_h", "形状": "×".join(map(str, res["shapes"]["qh"])),
          "说明": f"H = {res['n_heads']}，d_k = {res['head_dim']}"},
-        {"步骤": "4. 打分", "张量": "S", "形状": "×".join(map(str, res["shapes"]["scores"])),
-         "说明": "Q·K^T / √d_k，每个头一个 T×T"},
+        {"步骤": "4. 打分与缩放", "张量": "S = Q·K^T / √d_k", "形状": "×".join(map(str, res["shapes"]["scores"])),
+         "说明": "原始内积 Q·K^T 除以 √d_k 后送入 softmax"},
         {"步骤": "5. softmax", "张量": "A", "形状": "×".join(map(str, res["shapes"]["scores"])),
          "说明": "按最后一维归一化，每行和 = 1"},
         {"步骤": "6. 加权求和", "张量": "C = A·V", "形状": "×".join(map(str, res["shapes"]["ctx"])),
@@ -171,7 +176,7 @@ with tab1:
 
     m = res["metrics"]
     st.success(
-        f"数值校验：注意力权重最大误差 {m['attn_weights_max_abs_diff']:.2e}，"
+        f"数值校验（L{n_layers - 1}）：注意力权重最大误差 {m['attn_weights_max_abs_diff']:.2e}，"
         f"残差+LN 最大误差 {m['residual_ln_max_abs_diff']:.2e}（0 表示逐位相同）"
     )
     st.caption("每行 softmax 求和范围 "
@@ -182,20 +187,27 @@ with tab2:
     layer = c1.selectbox("层（L）", list(range(n_layers)), index=n_layers - 1)
     head = c2.selectbox("头（H）", list(range(n_heads)), index=int(res["head_idx"]))
 
+    raw_scores = res["raw_all"][layer][head]
     scores = res["s_all"][layer][head]
     weights = res["w_all"][layer][head]
-    path = "output/02_mechanism_interactive.png"
-    plot_mechanism(tokens, scores, weights,
-                   title=f"第 L{layer} 层 · H{head} 头：原始打分 → softmax",
-                   save_path=path)
-    st.image(path)
+    fig_interactive = plot_mechanism(
+        tokens, scores, weights,
+        title=f"第 L{layer} 层 · H{head} 头：缩放后打分 S → softmax 权重 A",
+        save_path=None,
+    )
+    st.image(fig_interactive)
 
     ent = float(head_entropy(weights)[0])
     peak = tokens[int(np.argmax(weights[0]))]
+    lm = res["metrics_by_layer"][layer]
     st.metric("该头归一化熵（0 集中 / 1 平均）", f"{ent:.3f}")
     st.write(f"[CLS] 这一行最关注：**{peak}**（{weights[0].max() * 100:.1f}%）")
-    st.caption(f"原始打分范围 {scores.min():.2f} ~ {scores.max():.2f}；"
-               f"除以 √{res['head_dim']} = {res['head_dim'] ** 0.5:.1f} 之后再 softmax")
+    st.caption(
+        f"未缩放打分 Q·K^T 范围 {raw_scores.min():.2f} ~ {raw_scores.max():.2f}；"
+        f"除以 √{res['head_dim']} = {res['head_dim'] ** 0.5:.1f} 后范围 "
+        f"{scores.min():.2f} ~ {scores.max():.2f}；"
+        f"L{layer} 校验误差：权重 {lm['attn_weights_max_abs_diff']:.2e} / 残差+LN {lm['residual_ln_max_abs_diff']:.2e}"
+    )
 
 with tab3:
     st.image(res["figs"][1], caption="6 层 × 12 头；行 = query，列 = key，每格按自身最大值归一化")

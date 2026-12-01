@@ -82,7 +82,7 @@
     </div>
     <div class="probe-grid">
       <div class="heat-wrap">
-        <div class="heat-title">原始打分 S = Q·Kᵀ / √d_k<span>有正有负，只是匹配度</span></div>
+        <div class="heat-title">缩放后打分 S = Q·Kᵀ / √d_k<span>有正有负，送入 softmax 前的匹配度</span></div>
         <div class="heat" id="heatScores"></div>
       </div>
       <div class="heat-wrap">
@@ -121,20 +121,20 @@
         <div class="kv"><span>Q</span><b id="st2-q">—</b></div>
         <div class="kv"><span>拆头后 Q_h</span><b id="st2-qh">—</b></div>
         <div class="kv"><span>K / V（同形状）</span><b id="st2-kv">—</b></div>
-        <div class="kv"><span>例：Q[<i id="st2-focus">—</i>] · K[CLS]</span><b class="dot" id="st2-dot">—</b></div>
-        <p class="note">内积越大，说明这个 key 提供的信息和这个 query 想找的东西越对得上。</p>
+        <div class="kv"><span>例：Q[CLS] · K[<i id="st2-focus">—</i>]</span><b class="dot" id="st2-dot">—</b></div>
+        <p class="note">内积越大，说明这个 key 提供的信息和 [CLS] 这个 query 想找的东西越对得上。</p>
       </article>
 
       <article class="stage">
-        <div class="stage-head"><span class="step">3</span>打分 S = Q·Kᵀ</div>
-        <div class="kv"><span>本层范围</span><b id="st3-range">—</b></div>
+        <div class="stage-head"><span class="step">3</span>打分 S_raw = Q·Kᵀ（未缩放）</div>
+        <div class="kv"><span>本层未缩放范围</span><b id="st3-range">—</b></div>
         <div class="top5" id="st3-top"></div>
       </article>
 
       <article class="stage">
         <div class="stage-head"><span class="step">4</span>缩放 ÷ √d_k</div>
         <div class="kv"><span>d_k = <i id="st4-dk">—</i>，√d_k</span><b id="st4-root">—</b></div>
-        <div class="kv"><span>[CLS] 行标准差</span><b id="st4-std">—</b></div>
+        <div class="kv"><span>[CLS] 行标准差（前 → 后）</span><b id="st4-std">—</b></div>
         <p class="note">d_k 越大内积方差越大，softmax 会被推成近似 one-hot、梯度几乎消失；除以 √d_k 把方差拉回 1 附近。</p>
       </article>
 
