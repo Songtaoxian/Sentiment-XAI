@@ -2,13 +2,16 @@
 
 图目录：
     output/01_pipeline.png          机制流程图（一次前向里发生的全部步骤）
-    output/02_mechanism.png         单个头的 原始打分 与 softmax 后权重 对照
+    output/02_mechanism.png         单个头的 缩放后打分 与 softmax 后权重 对照
     output/03_heads_grid.png        6 层 × 12 头的注意力矩阵全景（多头分工）
     output/04_layer_evolution.png   [CLS] 的注意力随层深如何演化（6 × T）
     output/05_word_importance.png   词级归因：最后一层 vs attention rollout
     output/heatmap.png              旧版单行词重要性热力图（保留兼容）
+
+所有 plot_* 函数在传入 save_path=None 时直接返回 PNG 字节流，避免多会话并发写文件冲突。
 """
 
+import io
 import os
 
 import matplotlib
@@ -29,12 +32,29 @@ def _ensure_dir(path):
         os.makedirs(d, exist_ok=True)
 
 
+def _finalize_figure(fig, save_path, label, save_kwargs=None):
+    """将图像保存至磁盘或返回内存 PNG bytes，并确保关闭 figure 释放内存。"""
+    kwargs = {"dpi": 150}
+    if save_kwargs:
+        kwargs.update(save_kwargs)
+    try:
+        if save_path is None:
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", **kwargs)
+            return buf.getvalue()
+        _ensure_dir(save_path)
+        fig.savefig(save_path, **kwargs)
+        print(f"[fig] {label} -> {save_path}")
+        return save_path
+    finally:
+        plt.close(fig)
+
+
 # ======================================================================
 # 1. 机制流程图
 # ======================================================================
 def plot_pipeline(save_path="output/01_pipeline.png"):
     _setup_font()
-    _ensure_dir(save_path)
     from matplotlib.patches import FancyBboxPatch, Rectangle
 
     fig, ax = plt.subplots(figsize=(15.5, 9))
@@ -69,7 +89,7 @@ def plot_pipeline(save_path="output/01_pipeline.png"):
     box(33, 31.6, 13, 5.0, "V = X_l W_V", fs=9.0)
 
     box(4, 23.6, 42, 5.4, "3. 拆多头：T×768 → H×T×64\nH = 12 个头，每头 d_k = 64")
-    box(4, 16.0, 42, 5.4, "4. 打分 S = Q·K^T / √d_k\nH×T×T（每格 = 一个 query 对一个 key 的匹配度）")
+    box(4, 16.0, 42, 5.4, "4. 打分与缩放 S = Q·K^T / √d_k\nH×T×T（每格 = 一个 query 对一个 key 的匹配度）")
     box(4, 8.5, 42, 5.4, "5. softmax(dim = -1) → A\nH×T×T，每一行加起来 = 1（注意力权重）")
     box(4, 1.0, 42, 5.4, "6. 加权求和 C = A·V → 拼头 → W_O\nH×T×64 → T×768（上下文向量）")
 
@@ -113,19 +133,16 @@ def plot_pipeline(save_path="output/01_pipeline.png"):
 
     ax.set_title("DistilBERT self-attention：一次前向里到底发生了什么",
                  fontsize=15, pad=10, color="#12263a")
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=150)
-    plt.close()
-    print(f"[fig] 机制流程图 -> {save_path}")
+    fig.tight_layout()
+    return _finalize_figure(fig, save_path, "机制流程图")
 
 
 # ======================================================================
-# 2. 单个头：原始打分 vs softmax 后
+# 2. 单个头：缩放后打分 vs softmax 后
 # ======================================================================
 def plot_mechanism(tokens, scores, weights, title, save_path="output/02_mechanism.png"):
-    """scores / weights 都是 [T, T] 的单头矩阵。"""
+    """scores / weights 都是 [T, T] 的单头矩阵（scores 为已缩放打分 Q·K^T / √d_k）。"""
     _setup_font()
-    _ensure_dir(save_path)
     t = len(tokens)
     panel = max(4.2, 0.40 * t)
     fig, axes = plt.subplots(1, 2, figsize=(2 * (panel + 1.05) + 0.5, panel + 1.9))
@@ -133,7 +150,7 @@ def plot_mechanism(tokens, scores, weights, title, save_path="output/02_mechanis
 
     vmax = float(np.abs(scores).max()) or 1.0
     im0 = axes[0].imshow(scores, cmap="RdBu_r", vmin=-vmax, vmax=vmax)
-    axes[0].set_title("4. 原始打分  S = Q·K^T / √d_k\n（有正有负，只是「匹配度」）", fontsize=10)
+    axes[0].set_title("4. 缩放后打分  S = Q·K^T / √d_k\n（有正有负，送入 softmax 前的匹配度）", fontsize=10)
     fig.colorbar(im0, cax=make_axes_locatable(axes[0]).append_axes("right", size="4%", pad=0.12))
 
     im1 = axes[1].imshow(weights, cmap="Reds", vmin=0, vmax=1)
@@ -156,10 +173,10 @@ def plot_mechanism(tokens, scores, weights, title, save_path="output/02_mechanis
                             fontsize=7.5, color="white" if light else "#333333")
 
     fig.suptitle(title, fontsize=12, y=1.02)
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=150, bbox_inches="tight")
-    plt.close()
-    print(f"[fig] 单头打分/权重对照 -> {save_path}")
+    fig.tight_layout()
+    return _finalize_figure(
+        fig, save_path, "单头打分/权重对照", save_kwargs={"bbox_inches": "tight"}
+    )
 
 
 # ======================================================================
@@ -168,7 +185,6 @@ def plot_mechanism(tokens, scores, weights, title, save_path="output/02_mechanis
 def plot_heads_grid(attn_layers, tokens, save_path="output/03_heads_grid.png"):
     """attn_layers: [L, H, T, T]。每格按自身最大值归一化，只比较"集中程度"。"""
     _setup_font()
-    _ensure_dir(save_path)
     n_layers, n_heads, t, _ = attn_layers.shape
     fig, axes = plt.subplots(n_layers, n_heads,
                              figsize=(max(12, 1.25 * n_heads + 2), max(6, 1.25 * n_layers + 1.8)))
@@ -192,9 +208,12 @@ def plot_heads_grid(attn_layers, tokens, save_path="output/03_heads_grid.png"):
                  fontsize=11.5)
     fig.text(0.5, 0.025, "列（key）从左到右：" + " | ".join(tokens),
              ha="center", fontsize=8.5, color="#333333")
-    plt.savefig(save_path, dpi=150, bbox_inches="tight", pad_inches=0.25)
-    plt.close()
-    print(f"[fig] 多头全景 -> {save_path}")
+    return _finalize_figure(
+        fig,
+        save_path,
+        "多头全景",
+        save_kwargs={"bbox_inches": "tight", "pad_inches": 0.25},
+    )
 
 
 # ======================================================================
@@ -203,12 +222,12 @@ def plot_heads_grid(attn_layers, tokens, save_path="output/03_heads_grid.png"):
 def plot_layer_evolution(attn_layers, tokens, save_path="output/04_layer_evolution.png"):
     """把每层所有头平均后取 [CLS] 行，得到 [L, T] 的演化图。"""
     _setup_font()
-    _ensure_dir(save_path)
     n_layers, _, t, _ = attn_layers.shape
     cls_rows = attn_layers.mean(axis=1)[:, 0, :]          # [L, T]
 
     fig, ax = plt.subplots(figsize=(max(10, 0.75 * t + 4), max(3.6, 0.45 * n_layers + 2.2)))
-    im = ax.imshow(cls_rows, cmap="YlGnBu", aspect="auto", vmin=0, vmax=cls_rows.max())
+    vmax = float(cls_rows.max()) or 1.0
+    im = ax.imshow(cls_rows, cmap="YlGnBu", aspect="auto", vmin=0, vmax=vmax)
     ax.set_xticks(np.arange(t))
     ax.set_xticklabels(tokens, rotation=45, ha="right", fontsize=9)
     ax.set_yticks(np.arange(n_layers))
@@ -221,11 +240,9 @@ def plot_layer_evolution(attn_layers, tokens, save_path="output/04_layer_evoluti
             for j in range(t):
                 v = cls_rows[i, j]
                 ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=6.5,
-                        color="white" if v > 0.55 * cls_rows.max() else "#222222")
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=150)
-    plt.close()
-    print(f"[fig] 层间演化 -> {save_path}")
+                        color="white" if v > 0.55 * vmax else "#222222")
+    fig.tight_layout()
+    return _finalize_figure(fig, save_path, "层间演化")
 
 
 # ======================================================================
@@ -234,12 +251,14 @@ def plot_layer_evolution(attn_layers, tokens, save_path="output/04_layer_evoluti
 def plot_word_importance(words, score_dict, save_path="output/05_word_importance.png"):
     """score_dict: {方法名: [每词分数]}，画成多行热力图。"""
     _setup_font()
-    _ensure_dir(save_path)
+    if not words:
+        return b"" if save_path is None else save_path
     names = list(score_dict.keys())
-    mat = np.array([score_dict[n] for n in names])
+    mat = np.array([score_dict[n] for n in names], dtype=np.float64)
 
     fig, ax = plt.subplots(figsize=(max(8, 0.85 * len(words) + 3.5), max(3.2, 0.9 * len(names) + 2)))
-    im = ax.imshow(mat, cmap="Reds", aspect="auto", vmin=0, vmax=max(1.0, mat.max()))
+    vmax = max(1.0, float(mat.max()))
+    im = ax.imshow(mat, cmap="Reds", aspect="auto", vmin=0, vmax=vmax)
     ax.set_xticks(np.arange(len(words)))
     ax.set_xticklabels(words, rotation=45, ha="right", fontsize=9)
     ax.set_yticks(np.arange(len(names)))
@@ -251,11 +270,9 @@ def plot_word_importance(words, score_dict, save_path="output/05_word_importance
         for j in range(len(words)):
             v = mat[i, j]
             ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=7,
-                    color="white" if v > 0.6 else "#222222")
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=150)
-    plt.close()
-    print(f"[fig] 词级归因对比 -> {save_path}")
+                    color="white" if v > 0.6 * vmax else "#222222")
+    fig.tight_layout()
+    return _finalize_figure(fig, save_path, "词级归因对比")
 
 
 # ======================================================================
@@ -263,7 +280,7 @@ def plot_word_importance(words, score_dict, save_path="output/05_word_importance
 # ======================================================================
 def print_highlight_text(words, scores):
     """终端彩色打印，分数越高越红"""
-    from colorama import init, Fore
+    from colorama import Fore, init
     init(autoreset=True)
     for w, s in zip(words, scores):
         if s > 0.7:
@@ -279,18 +296,17 @@ def print_highlight_text(words, scores):
 def plot_heatmap(words, scores, save_path="output/heatmap.png"):
     """绘制词重要性热力图（旧版单行，保留给原流程用）"""
     _setup_font()
-    _ensure_dir(save_path)
+    if not words:
+        return b"" if save_path is None else save_path
 
-    fig, ax = plt.subplots(figsize=(len(words) * 0.8, 2))
-    scores = np.array(scores).reshape(1, -1)
-    im = ax.imshow(scores, cmap="Reds", vmin=0, vmax=1)
+    fig, ax = plt.subplots(figsize=(max(4.0, len(words) * 0.8), 2))
+    scores_arr = np.array(scores, dtype=np.float64).reshape(1, -1)
+    im = ax.imshow(scores_arr, cmap="Reds", vmin=0, vmax=1)
 
     ax.set_xticks(np.arange(len(words)))
     ax.set_xticklabels(words, rotation=30, ha="right")
     ax.set_yticks([])
-    plt.colorbar(im, ax=ax, shrink=0.6)
-    plt.title("Word Importance Heatmap (Attention Weights)")
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=150)
-    plt.close()
-    print(f"Heatmap saved to {save_path}")
+    fig.colorbar(im, ax=ax, shrink=0.6)
+    ax.set_title("Word Importance Heatmap (Attention Weights)")
+    fig.tight_layout()
+    return _finalize_figure(fig, save_path, "旧版词重要性热力图")

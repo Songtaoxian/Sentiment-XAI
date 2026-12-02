@@ -14,6 +14,7 @@ from utils.attention_trace import (
     trace_layer,
     attention_rollout,
     head_entropy,
+    pick_focus_token,
     pick_peaked_head,
 )
 from utils.explain import merge_subwords
@@ -39,7 +40,7 @@ def shape(t):
 
 
 def explain_once(model, tokenizer, text):
-    tr = trace_layer(model, tokenizer, text)      # 追踪最后一层
+    tr = trace_layer(model, tokenizer, text)      # 追踪最后一层（1 次前向）
     tokens = tr["tokens"]
     t = len(tokens)
     heads, dk = tr["n_heads"], tr["head_dim"]
@@ -49,12 +50,11 @@ def explain_once(model, tokenizer, text):
     hr(f"[0] 分词：{text}")
     print(f"    切出来的 subword 序列（T = {t}）：")
     print("    " + "  ".join(f"{i}:{tok}" for i, tok in enumerate(tokens)))
-    print(f"    注意 ## 前缀 = 一个词的后续片段，后面会被合并回原词。")
+    print("    注意 ## 前缀 = 一个词的后续片段，后面会被合并回原词。")
 
     # ---------- [1] 嵌入 ----------
     hr("[1] 词嵌入 + 位置嵌入")
     h0 = tr["h0"]
-    word_emb = model.distilbert.embeddings.word_embeddings
     pos_emb = model.distilbert.embeddings.position_embeddings
     print(f"    词嵌入   word_emb   : [T,768]  -> 送入 block 前是 {shape(h0)}")
     print(f"    位置嵌入 pos_emb    : [{pos_emb.weight.shape[0]},768]，第 i 行只由位置 i 决定")
@@ -72,32 +72,35 @@ def explain_once(model, tokenizer, text):
 
     # 关注的词：最后一层 [CLS] 平均注意力最高的实词
     cls_last = attn[-1].mean(axis=0)[0]
-    specials = {0, t - 1}
-    focus = int(max((i for i in range(t) if i not in specials),
-                    key=lambda i: cls_last[i]))
+    focus = pick_focus_token(cls_last, t)
     head_idx, head_top = pick_peaked_head(tr["weights"][0].cpu().numpy())
 
-    q_focus = tr["qh"][0, head_idx, focus]
-    k_cls = tr["kh"][0, head_idx, 0]
-    raw_dot = q_focus @ k_cls
-    print(f"    例：第 H{head_idx} 头里，K[CLS] 与 Q[{tokens[focus]!r}] 的内积 = {raw_dot.item():.3f}")
-    print("    → 内积越大，说明「这个 key 提供的信息」和「这个 query 想找的东西」越对得上。")
+    # query = [CLS], key = focus，与下方阶段 [3]/[4]/[5] 的 [CLS] 行严格一致
+    q_cls = tr["qh"][0, head_idx, 0]
+    k_focus = tr["kh"][0, head_idx, focus]
+    raw_dot = q_cls @ k_focus
+    print(f"    例：第 H{head_idx} 头里，Q[CLS] 与 K[{tokens[focus]!r}] 的原始内积 = {raw_dot.item():.3f}"
+          f"（除以 √{dk} 后 = {raw_dot.item() / (dk ** 0.5):+.3f}）")
+    print("    → 内积越大，说明「这个 key 提供的信息」和「[CLS] 这个 query 想找的东西」越对得上。")
 
-    # ---------- [3] 打分 ----------
-    hr("[3] 打分矩阵 S = Q · Kᵀ")
-    s_all = tr["scores"][0].cpu().numpy()             # [H, T, T]
-    print(f"    形状：{s_all.shape}（12 个独立的 T×T 矩阵，每个头一份）")
-    print(f"    数值范围：{s_all.min():.2f} ~ {s_all.max():.2f}")
-    row = s_all[head_idx, 0]
-    top_raw = np.argsort(-row)[:5]
-    print(f"    H{head_idx} 里 [CLS] 这一行的原始打分前 5：")
+    # ---------- [3] 打分（未缩放） ----------
+    hr("[3] 打分矩阵 S_raw = Q · Kᵀ（未缩放）")
+    raw_all = tr["raw_scores"][0].cpu().numpy()   # [H, T, T]
+    s_all = tr["scores"][0].cpu().numpy()         # [H, T, T]，已除以 √d_k
+    print(f"    形状：{raw_all.shape}（12 个独立的 T×T 矩阵，每个头一份）")
+    print(f"    数值范围：{raw_all.min():.2f} ~ {raw_all.max():.2f}")
+    raw_row = raw_all[head_idx, 0]
+    top_raw = np.argsort(-raw_row)[:5]
+    print(f"    H{head_idx} 里 [CLS] 这一行的未缩放原始打分前 5：")
     for i in top_raw:
-        print(f"        {tokens[i]:>12s}  {row[i]:+.3f}")
+        print(f"        {tokens[i]:>12s}  {raw_row[i]:+.3f}")
 
     # ---------- [4] 缩放 ----------
-    hr(f"[4] 缩放：除以 √d_k = √{dk} = {dk ** 0.5:.1f}")
-    scaled = s_all / (dk ** 0.5)
-    print(f"    缩放前这一行的标准差 = {row.std():.3f}，缩放后 = {scaled[head_idx, 0].std():.3f}")
+    hr(f"[4] 缩放：S = S_raw / √d_k（√{dk} = {dk ** 0.5:.1f}）")
+    scaled_row = s_all[head_idx, 0]
+    print(f"    缩放前（Q·Kᵀ）这一行的标准差 = {raw_row.std():.3f}，"
+          f"缩放后（÷√{dk}） = {scaled_row.std():.3f}")
+    print(f"    缩放后范围：{s_all.min():.2f} ~ {s_all.max():.2f}")
     print("    为什么要缩放：d_k 越大，内积的方差越大，softmax 会被推成近似 one-hot，")
     print("    梯度几乎消失。除以 √d_k 把方差拉回 1 附近，注意力才不会退化。")
 
@@ -144,9 +147,7 @@ def explain_once(model, tokenizer, text):
     print("    各层 [CLS] 行（多头平均后）最关注的 token：")
     for l in range(attn.shape[0]):
         r = attn[l].mean(axis=0)[0]
-        r_masked = r.copy()
-        r_masked[[0, t - 1]] = -1
-        a = int(r_masked.argmax())
+        a = pick_focus_token(r, t)
         e = head_entropy(attn[l])
         print(f"    L{l}: 峰值 token = {tokens[a]:<14s} {r[a] * 100:5.1f}%   "
               f"头间熵 平均 {e.mean():.2f} / 最尖 H{e.argmin()}({e.min():.2f}) / 最平 H{e.argmax()}({e.max():.2f})")
@@ -157,7 +158,6 @@ def explain_once(model, tokenizer, text):
     roll = attention_rollout(attn)[0]
     words, s_last = merge_subwords(tokens, last_row)
     _, s_roll = merge_subwords(tokens, roll)
-    n = len(words)
 
     print(f"    方案 A  最后一层 L{attn.shape[0] - 1} 多头平均 + subword 合并")
     for i in np.argsort(-s_last)[:5]:
@@ -195,13 +195,19 @@ def main():
     print("Model loaded. 直接回车跳过；输入 quit 退出。\n")
 
     while True:
-        text = input("Please input your review: ").strip()
+        try:
+            text = input("Please input your review: ").strip()
+        except EOFError:
+            break
         if text.lower() == "quit":
             break
         if not text:
             text = "The cake tastes great but it is too expensive"
             print(f"(使用示例句子：{text})")
-        explain_once(model, tokenizer, text)
+        try:
+            explain_once(model, tokenizer, text)
+        except ValueError as e:
+            print(f"[输入提示] {e}\n")
 
 
 if __name__ == "__main__":
