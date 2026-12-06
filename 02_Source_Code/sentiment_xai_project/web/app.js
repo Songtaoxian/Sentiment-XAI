@@ -1,10 +1,15 @@
 /* 前端渲染：所有数字都来自后端 /api/analyze 的 JSON，页面只负责排版和交互 */
 
 const $ = (id) => document.getElementById(id);
-const state = { d: null, L: 0, H: 0 };
+const state = { d: null, L: 0, H: 0, hlMode: "occlusion", masked: new Set(), cf: null };
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fx = (x, n = 3) => (x === null || x === undefined || Number.isNaN(x)) ? "—" : Number(x).toFixed(n);
+const signedFx = (x, n = 3) => {
+  if (x === null || x === undefined || Number.isNaN(x)) return "—";
+  const v = Number(x);
+  return `${v >= 0 ? "+" : ""}${v.toFixed(n)}`;
+};
 const sci = (x) => { const v = Number(x); return v === 0 ? "0.00e+00" : v.toExponential(2); };
 const dims = (a) => (a ? a.join(" × ") : "—");
 
@@ -76,7 +81,6 @@ function buildHeatmapCanvas(container, mat, tokens, kind) {
   const vmax = kind === "scores" ? maxAbs2D(mat) : 1;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
-  // 离屏缓存基础热力图，mousemove 时仅叠加悬停边框，无闪烁
   const baseCanvas = document.createElement("canvas");
   baseCanvas.width = Math.ceil(width * dpr);
   baseCanvas.height = Math.ceil(height * dpr);
@@ -85,7 +89,6 @@ function buildHeatmapCanvas(container, mat, tokens, kind) {
 
   const monoFont = 'ui-monospace,SFMono-Regular,"SF Mono",Consolas,monospace';
 
-  // 列标签（顶部 48° 旋转）
   const labelStride = T > 40 ? Math.ceil(T / 32) : 1;
   bctx.font = `10px ${monoFont}`;
   bctx.fillStyle = "#64748b";
@@ -101,7 +104,6 @@ function buildHeatmapCanvas(container, mat, tokens, kind) {
     bctx.restore();
   }
 
-  // 行标签 + 格子
   const drawNumbers = T <= 16 && cell >= 24;
   for (let i = 0; i < T; i++) {
     const y = padTop + i * step;
@@ -207,12 +209,133 @@ function hideTip() { tip().classList.remove("show"); tip().classList.remove("on"
 /* ---------- 小部件 ---------- */
 function top5Bar(list) {
   const maxAbs = Math.max(...list.map((x) => Math.abs(x.v)), 1e-9);
-  return list.map(({ token, v, extra }) => `
+  return list.map(({ token, v, extra, negDir }) => `
     <div class="bar-row" title="${esc(token)}">
       <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(token)}</span>
-      <div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, (Math.abs(v) / maxAbs) * 100)}%"></div></div>
+      <div class="bar-track"><div class="bar-fill ${negDir ? "neg-dir" : ""}" style="width:${Math.max(2, (Math.abs(v) / maxAbs) * 100)}%"></div></div>
       <span class="bar-val">${extra !== undefined ? extra : fx(v)}</span>
     </div>`).join("");
+}
+
+function renderHighlight(d) {
+  const hasOcc = Array.isArray(d.s_occ) && d.s_occ.length === d.words.length;
+  const hasGrad = Array.isArray(d.s_grad) && d.s_grad.length === d.words.length;
+  let mode = state.hlMode;
+  if (mode === "occlusion" && !hasOcc) mode = "rollout";
+  if (mode === "grad_input" && !hasGrad) mode = "rollout";
+
+  const titles = {
+    occlusion: "词级归因 · 因果遮蔽 Occlusion（红=支持，蓝=反对；点击任意词可实时 [MASK] 做反事实实验）",
+    grad_input: "词级归因 · 梯度×输入 Grad×Input（红=正灵敏度，蓝=负灵敏度；点击任意词可实时 [MASK]）",
+    rollout: "词级归因 · attention rollout（点击任意词可实时 [MASK] 验证虚词是否真的影响预测）",
+    last_layer: "词级归因 · 最后一层多头平均注意力（点击任意词可实时 [MASK] 做反事实验证）",
+  };
+  $("hlTitle").textContent = titles[mode] || titles.rollout;
+  $("hlTabs").querySelectorAll("button[data-mode]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.mode === mode);
+  });
+  $("cfReset").hidden = state.masked.size === 0;
+
+  const occDeltas = Array.isArray(d.s_occ_delta) ? d.s_occ_delta : [];
+  const gradRaw = Array.isArray(d.s_grad_raw) ? d.s_grad_raw : [];
+  const maxNegOcc = occDeltas.length ? Math.max(...occDeltas.map((x) => (x < 0 ? -x : 0)), 1e-9) : 1;
+  const maxNegGrad = gradRaw.length ? Math.max(...gradRaw.map((x) => (x < 0 ? -x : 0)), 1e-9) : 1;
+
+  $("hlText").innerHTML = d.words.map((w, i) => {
+    const sLast = d.s_last[i];
+    const sRoll = d.s_roll[i];
+    const sOcc = hasOcc ? d.s_occ[i] : 0;
+    const sGrad = hasGrad ? d.s_grad[i] : 0;
+    const dP = occDeltas[i];
+    const gRaw = gradRaw[i];
+    const isMasked = state.masked.has(i);
+    const tipText = `点击切换 [MASK] · ${w} · A:${fx(sLast)} / B:${fx(sRoll)}`
+      + (hasOcc ? ` / C:${fx(sOcc)} (ΔP=${signedFx(dP, 4)})` : "")
+      + (hasGrad ? ` / D:${fx(sGrad)} (${signedFx(gRaw, 2)})` : "");
+
+    if (isMasked) {
+      return `<span class="hl-word masked" data-widx="${i}" title="${esc(tipText)}">${esc(w)}</span>`;
+    }
+    if (mode === "occlusion" && dP !== undefined && dP < -0.005) {
+      const t = Math.min(1, (-dP) / maxNegOcc);
+      const a = 0.10 + 0.55 * t;
+      const ink = t > 0.72 ? "#ffffff" : "#1e3a8a";
+      return `<span class="hl-word" data-widx="${i}" style="background:rgba(37,99,235,${a.toFixed(3)});color:${ink}" title="${esc(tipText)}">${esc(w)}</span>`;
+    }
+    if (mode === "grad_input" && gRaw !== undefined && gRaw < -0.01) {
+      const t = Math.min(1, (-gRaw) / maxNegGrad);
+      const a = 0.10 + 0.55 * t;
+      const ink = t > 0.72 ? "#ffffff" : "#1e3a8a";
+      return `<span class="hl-word" data-widx="${i}" style="background:rgba(37,99,235,${a.toFixed(3)});color:${ink}" title="${esc(tipText)}">${esc(w)}</span>`;
+    }
+
+    const s = mode === "occlusion" ? sOcc : (mode === "grad_input" ? sGrad : (mode === "last_layer" ? sLast : sRoll));
+    const a = 0.08 + 0.62 * s;
+    const ink = s > 0.72 ? "#ffffff" : "#111827";
+    return `<span class="hl-word" data-widx="${i}" style="background:rgba(220,38,38,${a.toFixed(3)});color:${ink}" title="${esc(tipText)}">${esc(w)}</span>`;
+  }).join("");
+
+  renderCounterfactual();
+}
+
+function renderCounterfactual() {
+  const box = $("cfBox");
+  const cf = state.cf;
+  if (!cf || state.masked.size === 0) {
+    box.hidden = true;
+    box.innerHTML = "";
+    box.classList.remove("flipped");
+    return;
+  }
+  box.hidden = false;
+  box.classList.toggle("flipped", Boolean(cf.flipped));
+  const origCls = cf.orig.label.toUpperCase() === "POSITIVE" ? "pos" : "neg";
+  const newCls = cf.counterfactual.label.toUpperCase() === "POSITIVE" ? "pos" : "neg";
+  const dropPct = (cf.confidence_drop * 100).toFixed(1);
+  const badge = cf.flipped
+    ? `<span class="pill">⚡ 预测已翻转！（原类置信度下降 ${dropPct}%）</span>`
+    : `<span class="pill info">预测未翻转（原类置信度变化 ${signedFx(-cf.confidence_drop * 100, 1)}%）</span>`;
+
+  box.innerHTML = `
+    <div class="cf-top">
+      <span>What-If 反事实遮蔽：已遮蔽 <b>[${esc(cf.masked_words.join(", "))}]</b> · 耗时 ${fx(cf.elapsed_ms, 1)}ms</span>
+      ${badge}
+    </div>
+    <div class="cf-compare">
+      <div class="cf-side">
+        <div class="cf-k">原句预测</div>
+        <div class="cf-v ${origCls}">${esc(cf.orig.label)} · ${(cf.orig.confidence * 100).toFixed(1)}%</div>
+      </div>
+      <div class="cf-arrow">→</div>
+      <div class="cf-side">
+        <div class="cf-k">遮蔽后预测（原类概率 ${(cf.orig_class_prob_after * 100).toFixed(1)}%）</div>
+        <div class="cf-v ${newCls}">${esc(cf.counterfactual.label)} · ${(cf.counterfactual.confidence * 100).toFixed(1)}%</div>
+      </div>
+    </div>`;
+}
+
+async function runCounterfactual() {
+  if (!state.d) return;
+  if (state.masked.size === 0) {
+    state.cf = null;
+    renderHighlight(state.d);
+    return;
+  }
+  const indices = Array.from(state.masked).sort((a, b) => a - b);
+  try {
+    const r = await fetch("/api/counterfactual", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: state.d.text, masked_indices: indices }),
+    });
+    const cf = await r.json();
+    if (!r.ok) throw new Error(cf.error || `HTTP ${r.status}`);
+    state.cf = cf;
+    renderHighlight(state.d);
+  } catch (e) {
+    $("runState").textContent = "反事实评估失败：" + e.message;
+    $("runState").style.color = "#b91c1c";
+  }
 }
 
 /* ---------- 主渲染 ---------- */
@@ -224,6 +347,16 @@ function renderAll() {
   const layer = d.layers[L];
   const lm = layer.metrics || d.metrics;
   const root = Math.sqrt(d.head_dim);
+
+  /* 高 [UNK] 等预警条 */
+  const wb = $("warnBanner");
+  if (Array.isArray(d.warnings) && d.warnings.length > 0) {
+    wb.innerHTML = d.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join("");
+    wb.hidden = false;
+  } else {
+    wb.hidden = true;
+    wb.innerHTML = "";
+  }
 
   /* 摘要（校验误差与当前选中层 L 同步） */
   const predCls = d.pred.label.toUpperCase() === "POSITIVE" ? "pos" : "neg";
@@ -241,14 +374,8 @@ function renderAll() {
   $("sumErr").textContent = sci(lm.attn_weights_max_abs_diff);
   $("sumErr2").textContent = sci(lm.residual_ln_max_abs_diff);
 
-  /* 高亮 */
-  $("hlText").innerHTML = d.words.map((w, i) => {
-    const s = d.s_roll[i];
-    const a = 0.08 + 0.62 * s;
-    const ink = s > 0.72 ? "#ffffff" : "#111827";
-    return `<span class="hl-word" style="background:rgba(220,38,38,${a.toFixed(3)});color:${ink}"
-      title="${esc(w)} · rollout ${fx(s)}">${esc(w)}</span>`;
-  }).join("");
+  /* 高亮（支持 A/B/C 切换） */
+  renderHighlight(d);
 
   /* [0] 分词 */
   $("st0-t").textContent = T;
@@ -284,7 +411,7 @@ function renderAll() {
     .slice(0, 5);
   $("st3-top").innerHTML = top5Bar(sTop);
 
-  /* [4] 缩放（后端精确计算：未缩放标准差 → 缩放后标准差，避免双重除以 √d_k） */
+  /* [4] 缩放（后端精确计算：未缩放标准差 → 缩放后标准差） */
   $("st4-dk").textContent = d.head_dim;
   $("st4-root").textContent = fx(root, 1);
   const rawStd = layer.cls_raw_std ? layer.cls_raw_std[H] : null;
@@ -335,10 +462,38 @@ function renderAll() {
       <td>${fx(r.mean, 2)} / H${r.imin}(${fx(r.emin, 2)}) / H${r.imax}(${fx(r.emax, 2)})</td>
     </tr>`).join("");
 
-  /* [9] 归因 */
+  /* [9] 归因：A / B / C / D 四流派对照 + 忠实度定量检验 */
   const topWord = (scores) => scores.map((v, i) => ({ token: d.words[i], v })).sort((a, b) => b.v - a.v).slice(0, 5);
   $("st9-a").innerHTML = top5Bar(topWord(d.s_last));
   $("st9-b").innerHTML = top5Bar(topWord(d.s_roll));
+  if (Array.isArray(d.s_occ_delta) && d.s_occ_delta.length === d.words.length) {
+    const topOcc = d.s_occ_delta
+      .map((dp, i) => ({ token: d.words[i], v: dp, extra: signedFx(dp, 3), negDir: dp < 0 }))
+      .sort((a, b) => Math.abs(b.v) - Math.abs(a.v))
+      .slice(0, 5);
+    $("st9-c").innerHTML = top5Bar(topOcc);
+  } else {
+    $("st9-c").innerHTML = "<span class='note'>未启用遮蔽归因</span>";
+  }
+  if (Array.isArray(d.s_grad_raw) && d.s_grad_raw.length === d.words.length) {
+    const topGrad = d.s_grad_raw
+      .map((gv, i) => ({ token: d.words[i], v: gv, extra: signedFx(gv, 2), negDir: gv < 0 }))
+      .sort((a, b) => Math.abs(b.v) - Math.abs(a.v))
+      .slice(0, 5);
+    $("st9-d").innerHTML = top5Bar(topGrad);
+  } else {
+    $("st9-d").innerHTML = "<span class='note'>未启用梯度归因</span>";
+  }
+
+  const faith = d.faithfulness || {};
+  $("st9-faith").innerHTML = Object.values(faith).map((item) => {
+    const kw = (item.top_k_words || []).join(", ");
+    const suffText = item.sufficiency !== null && item.sufficiency !== undefined
+      ? ` · Suff ${signedFx(item.sufficiency, 3)}`
+      : "";
+    return `<span class="pill info" title="Comprehensiveness ↑（删去 Top-k 降幅）/ Sufficiency ↓（仅留 Top-k 落差）">${esc(item.name)} [${esc(kw)}]：Comp ${signedFx(item.comprehensiveness, 4)}${suffText}</span>`;
+  }).join("");
+
   $("st9-pred").innerHTML = `
     <span class="pill">预测 ${esc(d.pred.label)}</span>
     <span class="pill">置信度 ${fx(d.pred.confidence, 3)}</span>
@@ -356,9 +511,21 @@ function renderAll() {
     <div class="pstat"><span class="k">‖C[CLS]‖₂</span><span class="v">${fx(d.ctx_norm[L][H])}</span></div>
     <div class="pstat"><span class="k">缩放后打分范围</span><span class="v">${fx(layer.scaled_min, 2)} ~ ${fx(layer.scaled_max, 2)}</span></div>`;
 
-  /* 词表 */
-  $("wordTable").querySelector("tbody").innerHTML = d.words.map((w, i) => `
-    <tr><td>${esc(w)}</td><td>${fx(d.s_last[i])}</td><td>${fx(d.s_roll[i])}</td></tr>`).join("");
+  /* 词表（A / B / C / D 与删词 ΔP） */
+  const hasOcc = Array.isArray(d.s_occ) && d.s_occ.length === d.words.length;
+  const hasGrad = Array.isArray(d.s_grad) && d.s_grad.length === d.words.length;
+  $("wordTable").querySelector("tbody").innerHTML = d.words.map((w, i) => {
+    const dp = hasOcc ? d.s_occ_delta[i] : null;
+    const cls = dp === null ? "" : (dp > 0.01 ? "pos-delta" : (dp < -0.005 ? "neg-delta" : ""));
+    return `<tr>
+      <td>${esc(w)}</td>
+      <td>${fx(d.s_last[i])}</td>
+      <td>${fx(d.s_roll[i])}</td>
+      <td>${hasOcc ? fx(d.s_occ[i]) : "—"}</td>
+      <td class="${cls}">${dp !== null ? signedFx(dp, 4) : "—"}</td>
+      <td>${hasGrad ? fx(d.s_grad[i]) : "—"}</td>
+    </tr>`;
+  }).join("");
 
   /* 图（按需仅在新分析 ID 时赋值，切换 L/H 不重复拉图） */
   setImgOnce($("imgPipeline"), d.figures.pipeline);
@@ -372,6 +539,8 @@ function loadData(d) {
   state.d = d;
   state.L = d.n_layers - 1;
   state.H = d.example_head;
+  state.masked = new Set();
+  state.cf = null;
 
   const lSel = $("layerSel"), hSel = $("headSel");
   lSel.innerHTML = Array.from({ length: d.n_layers }, (_, i) => `<option value="${i}">L${i}</option>`).join("");
@@ -390,7 +559,7 @@ async function run() {
   btn.disabled = true;
   btn.classList.add("loading");
   $("runState").style.color = "";
-  $("runState").textContent = "拆解 6 层注意力中…";
+  $("runState").textContent = "拆解 6 层注意力与因果遮蔽归因中…";
 
   try {
     const r = await fetch("/api/analyze", {
@@ -401,7 +570,7 @@ async function run() {
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
     loadData(d);
-    $("runState").textContent = `完成 · 6 层 × 12 头 · 后端推理 ${d.seconds}s · T = ${d.t}`;
+    $("runState").textContent = `完成 · 6 层 × 12 头 + 4 种归因 · 后端 ${d.seconds}s · T = ${d.t}`;
     $("footPort").textContent = location.port || "80";
   } catch (e) {
     $("runState").textContent = "失败：" + e.message;
@@ -422,6 +591,28 @@ $("samples").addEventListener("click", (e) => {
   if (!b) return;
   $("text").value = b.dataset.text;
   $("text").focus();
+  run();
+});
+$("hlTabs").addEventListener("click", (e) => {
+  if (e.target.id === "cfReset") {
+    state.masked.clear();
+    state.cf = null;
+    if (state.d) renderHighlight(state.d);
+    return;
+  }
+  const b = e.target.closest("button[data-mode]");
+  if (!b || !state.d) return;
+  state.hlMode = b.dataset.mode;
+  renderHighlight(state.d);
+});
+$("hlText").addEventListener("click", (e) => {
+  const chip = e.target.closest(".hl-word[data-widx]");
+  if (!chip || !state.d) return;
+  const idx = +chip.dataset.widx;
+  if (state.masked.has(idx)) state.masked.delete(idx);
+  else state.masked.add(idx);
+  renderHighlight(state.d);
+  runCounterfactual();
 });
 $("layerSel").addEventListener("change", (e) => { state.L = +e.target.value; renderAll(); });
 $("headSel").addEventListener("change", (e) => { state.H = +e.target.value; renderAll(); });
