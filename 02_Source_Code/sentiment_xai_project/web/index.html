@@ -46,6 +46,8 @@
     <div class="run-state" id="runState"></div>
   </section>
 
+  <div class="warn-banner" id="warnBanner" hidden></div>
+
   <section class="summary" id="summary" hidden>
     <div class="pred-card">
       <div class="pred-label">预测</div>
@@ -59,8 +61,18 @@
       <div class="sum-item"><span class="k">残差+LN 校验误差</span><span class="v" id="sumErr2">—</span></div>
     </div>
     <div class="hl-block">
-      <div class="hl-title">词级归因 · attention rollout（越红越重）</div>
+      <div class="hl-head">
+        <div class="hl-title" id="hlTitle">词级归因 · 因果遮蔽 Occlusion（点击任意词可实时切换 [MASK] 做反事实实验）</div>
+        <div class="hl-tabs" id="hlTabs">
+          <button data-mode="occlusion" class="active">C · 因果遮蔽</button>
+          <button data-mode="grad_input">D · 梯度×输入</button>
+          <button data-mode="rollout">B · Rollout</button>
+          <button data-mode="last_layer">A · 最后一层</button>
+          <button id="cfReset" class="cf-reset" hidden>重置遮蔽</button>
+        </div>
+      </div>
       <div class="hl-text" id="hlText"></div>
+      <div class="cf-box" id="cfBox" hidden></div>
     </div>
   </section>
 
@@ -170,8 +182,8 @@
       </article>
 
       <article class="stage wide">
-        <div class="stage-head"><span class="step">9</span>汇总成人类能读的解释</div>
-        <div class="attr-grid">
+        <div class="stage-head"><span class="step">9</span>汇总成人类能读的解释（注意力 vs 因果遮蔽 vs 梯度×输入）</div>
+        <div class="attr-grid attr-grid-4">
           <div>
             <div class="attr-title">方案 A · 最后一层多头平均</div>
             <div class="top5" id="st9-a"></div>
@@ -180,7 +192,16 @@
             <div class="attr-title">方案 B · attention rollout</div>
             <div class="top5" id="st9-b"></div>
           </div>
+          <div>
+            <div class="attr-title">方案 C · 因果遮蔽 Occlusion（删词 ΔP）</div>
+            <div class="top5" id="st9-c"></div>
+          </div>
+          <div>
+            <div class="attr-title">方案 D · 梯度×输入 Grad×Input</div>
+            <div class="top5" id="st9-d"></div>
+          </div>
         </div>
+        <div class="check-row" id="st9-faith"></div>
         <div class="check-row" id="st9-pred"></div>
       </article>
 
@@ -205,10 +226,10 @@
     </div>
     <img id="imgWords" class="figure" alt="词级重要性热力图" />
     <table class="mini-table" id="wordTable">
-      <thead><tr><th>word</th><th>A：最后一层</th><th>B：rollout</th></tr></thead>
+      <thead><tr><th>word</th><th>A：最后一层</th><th>B：rollout</th><th>C：因果遮蔽</th><th>C：删词 ΔP</th><th>D：梯度×输入</th></tr></thead>
       <tbody></tbody>
     </table>
-    <p class="note">rollout 会把权重摊到虚词上（如 the），说明它更平滑，但不等于更可信——这正是注意力类解释被批评的地方。</p>
+    <p class="note">对比 A/B（纯注意力）与 C（因果遮蔽 Occlusion）：rollout 常把高权重分摊给虚词（如 the），但删掉虚词几乎不改变预测概率（ΔP ≈ 0），而删掉关键情感词会显著拉低置信度（ΔP > 0）；负 ΔP 表示与当前预测相反方向的拉扯词。</p>
   </section>
 
   <footer>

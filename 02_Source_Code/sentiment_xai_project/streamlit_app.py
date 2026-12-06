@@ -1,4 +1,4 @@
-"""Streamlit 版：用 4 个页签把注意力机制的完整流程看完。
+"""Streamlit 版：基于 SentimentXAIPipeline 的 4 页签交互看板。
 
 启动方式（项目目录下）：
     streamlit run streamlit_app.py
@@ -7,72 +7,68 @@
 import numpy as np
 import streamlit as st
 
-from utils.model_loader import load_model
-from utils.attention_trace import (
-    trace_all_layers,
-    attention_rollout,
-    head_entropy,
-    pick_peaked_head,
-)
-from utils.explain import merge_subwords
-from utils.visualizer import (
-    plot_pipeline,
-    plot_mechanism,
-    plot_heads_grid,
-    plot_layer_evolution,
-    plot_word_importance,
-)
+from utils.attention_trace import AttentionTracer
+from utils.pipeline import SentimentXAIPipeline
 
 st.set_page_config(page_title="Sentiment XAI · Attention Pipeline", layout="wide")
 
 
 @st.cache_resource(show_spinner=False)
-def get_model():
-    return load_model()
+def get_pipeline() -> SentimentXAIPipeline:
+    pipe = SentimentXAIPipeline()
+    pipe.ensure_ready()
+    return pipe
 
 
 @st.cache_data(show_spinner=False)
-def pipeline_fig():
-    return plot_pipeline(save_path=None)
+def pipeline_fig() -> bytes:
+    return get_pipeline().visualizer.plot_pipeline(save_path=None)
 
 
 @st.cache_data(show_spinner=False)
-def analyze(text):
-    """一次前向算完所有层，并在内存中生成 PNG 字节流，避免多会话写文件互相覆盖。"""
-    model, tokenizer = get_model()
-    tr_all = trace_all_layers(model, tokenizer, text)
-    n_layers = tr_all["n_layers"]
-    dim = tr_all["dim"]
-    layers_map = tr_all["layers"]
-    tr = layers_map[n_layers - 1]
+def analyze(text: str):
+    """一次前向算完所有层与 A/B/C 三种归因，并在内存中生成 PNG 字节流。"""
+    pipe = get_pipeline()
+    res = pipe.analyze(text)
+    tr = res.trace
+    last = tr.last_layer
+    viz = pipe.visualizer
+    tokens = tr.tokens
+    attn = tr.attn_layers
 
-    tokens = tr_all["tokens"]
-    attn = tr_all["attn_layers"]
+    raw_all = {l: tr.get_layer(l).raw_scores[0].cpu().numpy() for l in range(tr.n_layers)}
+    s_all = {l: tr.get_layer(l).scores[0].cpu().numpy() for l in range(tr.n_layers)}
+    w_all = {l: tr.get_layer(l).weights[0].cpu().numpy() for l in range(tr.n_layers)}
+    metrics_by_layer = {l: tr.get_layer(l).metrics.to_dict() for l in range(tr.n_layers)}
 
-    raw_all = {l: layers_map[l]["raw_scores"][0].cpu().numpy() for l in range(n_layers)}
-    s_all = {l: layers_map[l]["scores"][0].cpu().numpy() for l in range(n_layers)}
-    w_all = {l: layers_map[l]["weights"][0].cpu().numpy() for l in range(n_layers)}
-    metrics_by_layer = {l: layers_map[l]["metrics"] for l in range(n_layers)}
+    head_idx, head_top = res.example_head, res.head_top_idx
 
-    head_idx, head_top = pick_peaked_head(w_all[n_layers - 1])
-
-    last_row = attn[-1].mean(axis=0)[0]
-    roll = attention_rollout(attn)[0]
-    words, s_last = merge_subwords(tokens, last_row)
-    _, s_roll = merge_subwords(tokens, roll)
-
-    fig_head = plot_mechanism(
-        tokens, s_all[n_layers - 1][head_idx], w_all[n_layers - 1][head_idx],
-        title=f"单头注意力拆解：第 L{n_layers - 1} 层 · H{head_idx} 头（[CLS] 最关注 {tokens[head_top]!r}）",
+    fig_head = viz.plot_mechanism(
+        tokens,
+        s_all[tr.n_layers - 1][head_idx],
+        w_all[tr.n_layers - 1][head_idx],
+        title=f"单头注意力拆解：第 L{tr.n_layers - 1} 层 · H{head_idx} 头（[CLS] 最关注 {tokens[head_top]!r}）",
         save_path=None,
     )
-    fig_heads = plot_heads_grid(attn, tokens, save_path=None)
-    fig_layers = plot_layer_evolution(attn, tokens, save_path=None)
-    fig_words = plot_word_importance(
-        words,
-        {f"A：最后一层 L{n_layers - 1}": s_last, "B：attention rollout": s_roll},
+    fig_heads = viz.plot_heads_grid(attn, tokens, save_path=None)
+    fig_layers = viz.plot_layer_evolution(attn, tokens, save_path=None)
+    fig_words = viz.plot_word_importance(
+        res.words,
+        SentimentXAIPipeline.word_importance_score_dict(res),
         save_path=None,
     )
+
+    occ = res.occlusion_attr
+    grad = res.grad_input_attr
+    faith = {
+        k: {
+            "name": a.name,
+            "comprehensiveness": a.comprehensiveness,
+            "sufficiency": a.sufficiency,
+            "top_k_words": a.top_k_words,
+        }
+        for k, a in res.attributions.items()
+    }
 
     return {
         "tokens": tokens,
@@ -80,33 +76,47 @@ def analyze(text):
         "raw_all": raw_all,
         "s_all": s_all,
         "w_all": w_all,
-        "n_layers": n_layers,
-        "dim": dim,
-        "n_heads": tr_all["n_heads"],
-        "head_dim": tr_all["head_dim"],
-        "label": tr_all["pred_label"],
-        "confidence": tr_all["confidence"],
+        "n_layers": tr.n_layers,
+        "dim": tr.dim,
+        "n_heads": tr.n_heads,
+        "head_dim": tr.head_dim,
+        "label": tr.pred_label,
+        "confidence": tr.confidence,
         "head_idx": head_idx,
-        "metrics": tr["metrics"],
+        "metrics": last.metrics.to_dict(),
         "metrics_by_layer": metrics_by_layer,
         "shapes": {
-            "q": tuple(tr["q"].shape),
-            "qh": tuple(tr["qh"].shape),
-            "scores": tuple(tr["scores"].shape),
-            "ctx": tuple(tr["ctx"].shape),
-            "out": tuple(tr["attn_out"].shape),
+            "q": tuple(last.q.shape),
+            "qh": tuple(last.qh.shape),
+            "scores": tuple(last.scores.shape),
+            "ctx": tuple(last.ctx.shape),
+            "out": tuple(last.attn_out.shape),
         },
-        "words": words,
-        "s_last": s_last,
-        "s_roll": s_roll,
+        "words": res.words,
+        "s_last": res.last_layer_attr.scores,
+        "s_roll": res.rollout_attr.scores,
+        "s_occ": occ.scores if occ is not None else np.array([]),
+        "s_occ_delta": (
+            occ.raw_scores
+            if (occ is not None and occ.raw_scores is not None)
+            else np.array([])
+        ),
+        "s_grad": grad.scores if grad is not None else np.array([]),
+        "s_grad_raw": (
+            grad.raw_scores
+            if (grad is not None and grad.raw_scores is not None)
+            else np.array([])
+        ),
+        "faithfulness": faith,
+        "warnings": list(tr.warnings),
         "figs": [fig_head, fig_heads, fig_layers, fig_words],
     }
 
 
-model, tokenizer = get_model()
+pipe = get_pipeline()
 
 st.title("NLP XAI：Sentiment Analysis + 注意力机制完整流程")
-st.caption("DistilBERT · 6 层 · 12 头 · 每一步都打印形状并与模型内部数值对齐")
+st.caption("DistilBERT · 6 层 · 12 头 · OOP 架构（AttentionTracer + BaseAttributor A/B/C 多态归因）")
 
 text_input = st.text_area(
     "Input your review:",
@@ -119,7 +129,7 @@ if run_btn:
     if not text_input.strip():
         st.warning("请输入一段英文评论文本后再运行。")
     else:
-        with st.spinner("拆解 6 层注意力中…"):
+        with st.spinner("拆解 6 层注意力与因果遮蔽归因中…"):
             try:
                 st.session_state["res"] = analyze(text_input.strip())
             except ValueError as e:
@@ -134,21 +144,37 @@ if not res:
     st.info("输入一句话，点 Run Analysis。")
     st.stop()
 
+for warn in res.get("warnings", []):
+    st.warning(warn)
+
 tokens = res["tokens"]
 n_layers, n_heads = res["n_layers"], res["n_heads"]
 
 st.markdown(f"### 预测：{res['label']}　置信度 {res['confidence']:.3f}")
+hl_mode = st.radio(
+    "词级高亮依据：",
+    ["C：因果遮蔽 (Occlusion)", "D：梯度×输入 (Grad×Input)", "B：attention rollout", "A：最后一层注意力"],
+    horizontal=True,
+)
+if hl_mode.startswith("C") and len(res["s_occ"]) == len(res["words"]):
+    hl_scores = res["s_occ"]
+elif hl_mode.startswith("D") and len(res["s_grad"]) == len(res["words"]):
+    hl_scores = res["s_grad"]
+elif hl_mode.startswith("A"):
+    hl_scores = res["s_last"]
+else:
+    hl_scores = res["s_roll"]
+
 st.markdown(
     "　".join(
-        f"<span style='background-color:rgba(220,38,38,{s:.2f});padding:2px 4px;"
+        f"<span style='background-color:rgba(220,38,38,{float(s):.2f});padding:2px 4px;"
         f"border-radius:3px;color:{'white' if s > 0.6 else '#111'}'>{w}</span>"
-        for w, s in zip(res["words"], res["s_roll"])
+        for w, s in zip(res["words"], hl_scores)
     ),
     unsafe_allow_html=True,
 )
-st.caption("高亮 = attention rollout 的词级权重（越红越重），与命令行版一致")
 
-tab1, tab2, tab3, tab4 = st.tabs(["① 张量流程", "② 单头拆解", "③ 多头全景", "④ 词级归因"])
+tab1, tab2, tab3, tab4 = st.tabs(["① 张量流程", "② 单头拆解", "③ 多头全景", "④ 词级归因与忠实度"])
 
 with tab1:
     st.markdown(
@@ -179,8 +205,9 @@ with tab1:
         f"数值校验（L{n_layers - 1}）：注意力权重最大误差 {m['attn_weights_max_abs_diff']:.2e}，"
         f"残差+LN 最大误差 {m['residual_ln_max_abs_diff']:.2e}（0 表示逐位相同）"
     )
-    st.caption("每行 softmax 求和范围 "
-               f"{m['row_sum_min']:.4f} ~ {m['row_sum_max']:.4f}")
+    st.caption(
+        f"每行 softmax 求和范围 {m['row_sum_min']:.4f} ~ {m['row_sum_max']:.4f}"
+    )
 
 with tab2:
     c1, c2 = st.columns(2)
@@ -190,14 +217,16 @@ with tab2:
     raw_scores = res["raw_all"][layer][head]
     scores = res["s_all"][layer][head]
     weights = res["w_all"][layer][head]
-    fig_interactive = plot_mechanism(
-        tokens, scores, weights,
+    fig_interactive = pipe.visualizer.plot_mechanism(
+        tokens,
+        scores,
+        weights,
         title=f"第 L{layer} 层 · H{head} 头：缩放后打分 S → softmax 权重 A",
         save_path=None,
     )
     st.image(fig_interactive)
 
-    ent = float(head_entropy(weights)[0])
+    ent = float(AttentionTracer.compute_head_entropy(weights)[0])
     peak = tokens[int(np.argmax(weights[0]))]
     lm = res["metrics_by_layer"][layer]
     st.metric("该头归一化熵（0 集中 / 1 平均）", f"{ent:.3f}")
@@ -214,14 +243,33 @@ with tab3:
     st.image(res["figs"][2], caption="[CLS] 的注意力（多头平均）随层数演化")
 
 with tab4:
-    st.image(res["figs"][3], caption="A = 最后一层多头平均；B = attention rollout（跨层连乘）")
-    st.dataframe(
-        {
-            "word": res["words"],
-            f"A：最后一层 L{n_layers - 1}": np.round(res["s_last"], 3),
-            "B：attention rollout": np.round(res["s_roll"], 3),
-        },
-        hide_index=True, width="stretch",
+    st.image(res["figs"][3], caption="A = 最后一层多头平均；B = attention rollout；C = 因果遮蔽 (Occlusion)")
+
+    faith = res.get("faithfulness", {})
+    if faith:
+        cols = st.columns(len(faith))
+        for col, item in zip(cols, faith.values()):
+            comp = item["comprehensiveness"]
+            kw = ", ".join(item["top_k_words"])
+            col.metric(
+                label=f"{item['name']} · 忠实度 ΔP",
+                value=f"{comp:+.4f}" if comp is not None else "—",
+                delta=f"删去 [{kw}]",
+                delta_color="off",
+            )
+
+    table_data = {
+        "word": res["words"],
+        f"A：最后一层 L{n_layers - 1}": np.round(res["s_last"], 3),
+        "B：attention rollout": np.round(res["s_roll"], 3),
+    }
+    if len(res["s_occ"]) == len(res["words"]):
+        table_data["C：因果遮蔽 (归一化)"] = np.round(res["s_occ"], 3)
+        table_data["C：删词置信度变化 ΔP"] = np.round(res["s_occ_delta"], 4)
+    if len(res["s_grad"]) == len(res["words"]):
+        table_data["D：梯度×输入 (归一化)"] = np.round(res["s_grad"], 3)
+    st.dataframe(table_data, hide_index=True, width="stretch")
+    st.info(
+        "对比 A/B（纯注意力）与 C（因果遮蔽 Occlusion）可见：rollout 常把高权重分摊给虚词（如 the），"
+        "而删去虚词几乎不改变预测概率（ΔP ≈ 0），这从实验上直接印证了「注意力 ≠ 因果解释」。"
     )
-    st.info("rollout 把权重摊到虚词上（如 the），说明它更平滑，但不等于更可信——"
-            "这也是注意力类解释被批评的地方。")
